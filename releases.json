@@ -1,1 +1,8 @@
-{}
+{
+  "circle-packing": {
+    "version": "2026-12-25.1",
+    "url": "https://camus-circle-packin.onrender.com/contributor/a1fb612cc3aa8d3c41449d11fde6f563ac22e155-c9ff40cf6f9f583776030414e0c28585b6770df7a417ff85b72d88f43cc4a4e9.tar.gz",
+    "sha256": "c9ff40cf6f9f583776030414e0c28585b6770df7a417ff85b72d88f43cc4a4e9",
+    "node": "24.19.0"
+  }
+}
