@@ -1,144 +1,145 @@
 #!/bin/sh
-# camusup: install and switch Camus contributor CLI releases.
-# Usage: camusup <campaign> | camusup list
+# camusup: install and update the Camus contributor CLI.
 set -eu
 
+VERSION=0.1.0
+NODE_VERSION=24.19.0
 CAMUS_HOME=${CAMUS_HOME:-"$HOME/.camus"}
 MANIFEST=${CAMUSUP_MANIFEST:-https://raw.githubusercontent.com/camus-lab/camusup/main/releases.json}
-NODE_VERSION=24.19.0
+SELF_URL=${CAMUSUP_SELF_URL:-https://github.com/camus-lab/camusup/releases/latest/download/camusup}
 
 say() { printf 'camusup: %s\n' "$*"; }
-die() { printf 'camusup: %s\n' "$*" >&2; exit 1; }
+die() { say "$*" >&2; exit 1; }
 
 usage() {
   cat <<EOF
-Usage:
-  camusup <campaign>   install the current release for a campaign and make it active
+camusup $VERSION
+  camusup <campaign>   install or update a campaign's CLI and make it active
   camusup list         show installed releases
-
-Files are kept in $CAMUS_HOME (override with CAMUS_HOME).
+  camusup update       update camusup itself
 EOF
 }
 
-# fetch <url> <dest>: HTTPS only, except a loopback origin for local testing.
+# HTTPS only; plain HTTP is allowed for loopback so tests can run offline.
 fetch() {
   case $1 in
-    https://*) curl -fsSL --proto '=https' --proto-redir '=https' "$1" -o "$2" ;;
+    https://*) curl -fsSL --proto '=https' --proto-redir '=https' --retry 3 "$1" -o "$2" ;;
     http://127.0.0.1[:/]*|http://localhost[:/]*) curl -fsS "$1" -o "$2" ;;
     *) die "refusing a URL that is not HTTPS: $1" ;;
   esac
 }
 
-# sha256_check <file> <expected hex>
-sha256_check() {
-  python3 -c 'import hashlib, sys
-h = hashlib.sha256()
-with open(sys.argv[1], "rb") as f:
-    for block in iter(lambda: f.read(1 << 20), b""):
-        h.update(block)
-sys.exit(h.hexdigest() != sys.argv[2])' "$1" "$2"
+sha256() {
+  if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1"; else shasum -a 256 "$1"; fi | cut -d' ' -f1
 }
 
-# read_release <manifest file> <campaign>: prints version, url, sha256, node on four lines.
+# Prints version, url, sha256 and node for a campaign, one per line.
 read_release() {
   python3 - "$1" "$2" <<'PY'
 import json, re, sys
 from urllib.parse import urlsplit
 
 def fail(message):
-    sys.stderr.write("camusup: " + message + "\n")
-    sys.exit(1)
+    sys.exit("camusup: " + message)
 
 try:
-    with open(sys.argv[1], "rb") as handle:
-        manifest = json.load(handle)
+    releases = json.load(open(sys.argv[1]))
 except ValueError:
-    fail("the release manifest is not valid JSON")
-entry = manifest.get(sys.argv[2]) if isinstance(manifest, dict) else None
+    releases = None
+if not isinstance(releases, dict):
+    fail("the release manifest is not valid")
+entry = releases.get(sys.argv[2])
 if not isinstance(entry, dict):
-    names = ", ".join(sorted(manifest)) if isinstance(manifest, dict) and manifest else "none yet"
-    fail("no release for campaign '%s' (available: %s)" % (sys.argv[2], names))
-fields = [entry.get(key) for key in ("version", "url", "sha256", "node")]
-if not all(isinstance(value, str) for value in fields):
-    fail("the manifest entry needs version, url, sha256 and node as strings")
-version, url, sha256, node = fields
-if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", version):
-    fail("invalid version in manifest")
-if not re.fullmatch(r"[0-9a-f]{64}", sha256):
-    fail("invalid sha256 in manifest")
-if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", node):
-    fail("invalid node version in manifest")
-parts = urlsplit(url)
-loopback = parts.scheme == "http" and parts.hostname in ("127.0.0.1", "localhost")
-if not re.fullmatch(r"[A-Za-z0-9._~:/%-]+", url) or not (parts.scheme == "https" or loopback):
-    fail("invalid release URL in manifest")
-print(version, url, sha256, node, sep="\n")
+    fail("no release for campaign '%s' (available: %s)" % (sys.argv[2], ", ".join(sorted(releases)) or "none yet"))
+rules = {
+    "version": r"[A-Za-z0-9][A-Za-z0-9._-]*",
+    "url": r"[A-Za-z0-9._~:/%-]+",
+    "sha256": r"[0-9a-f]{64}",
+    "node": r"[0-9]+\.[0-9]+\.[0-9]+",
+}
+for key, rule in rules.items():
+    if not isinstance(entry.get(key), str) or not re.fullmatch(rule, entry[key]):
+        fail("invalid %s in manifest" % key)
+url = urlsplit(entry["url"])
+if url.scheme != "https" and not (url.scheme == "http" and url.hostname in ("127.0.0.1", "localhost")):
+    fail("invalid url in manifest")
+print(*(entry[key] for key in rules), sep="\n")
 PY
 }
 
+setup() {
+  case $CAMUS_HOME in
+    *\'*) die "CAMUS_HOME must not contain a quote" ;;
+    /*) ;;
+    *) die "CAMUS_HOME must be an absolute path" ;;
+  esac
+  for tool in curl tar python3; do
+    command -v "$tool" >/dev/null 2>&1 || die "install $tool first"
+  done
+  mkdir -p "$CAMUS_HOME/bin"
+  tmp=$(mktemp -d "$CAMUS_HOME/.tmp.XXXXXX")
+  trap 'rm -rf "$tmp"' EXIT
+}
+
+path_hint() {
+  case ":$PATH:" in
+    *":$CAMUS_HOME/bin:"*) ;;
+    *) say "add $CAMUS_HOME/bin to your PATH" ;;
+  esac
+}
+
+# Sets node_dir to a managed Node, or leaves it empty when the right one is on PATH.
 ensure_node() {
   node_dir=
   if [ "$(node --version 2>/dev/null || true)" = "v$NODE_VERSION" ]; then return; fi
   node_dir="$CAMUS_HOME/node/$NODE_VERSION"
   if [ -x "$node_dir/bin/node" ]; then return; fi
   case "$(uname -s)/$(uname -m)" in
-    Linux/x86_64) archive=node-v$NODE_VERSION-linux-x64.tar.xz; sha=14b342e71204f811bde6153be8e04b62aef63c236fef92b55f9c83154b409647 ;;
-    Linux/aarch64|Linux/arm64) archive=node-v$NODE_VERSION-linux-arm64.tar.xz; sha=01443c1e1a29e531ccad5a46fefa6df490d2189c49f7955904aecdbb0fe86fdc ;;
-    Darwin/arm64) archive=node-v$NODE_VERSION-darwin-arm64.tar.gz; sha=8294b7aa9b03997481c06babf1e8b270c859358f27da57a11509afe537ac381d ;;
-    Darwin/x86_64) archive=node-v$NODE_VERSION-darwin-x64.tar.gz; sha=d1b5e999db158c62fe8f7267a4476b035d8bd93b1a605bac24a3f0dd166e3316 ;;
-    *) die "unsupported OS or architecture: $(uname -s)/$(uname -m)" ;;
+    Linux/x86_64) archive=linux-x64.tar.xz sha=14b342e71204f811bde6153be8e04b62aef63c236fef92b55f9c83154b409647 ;;
+    Linux/aarch64|Linux/arm64) archive=linux-arm64.tar.xz sha=01443c1e1a29e531ccad5a46fefa6df490d2189c49f7955904aecdbb0fe86fdc ;;
+    Darwin/arm64) archive=darwin-arm64.tar.gz sha=8294b7aa9b03997481c06babf1e8b270c859358f27da57a11509afe537ac381d ;;
+    Darwin/x86_64) archive=darwin-x64.tar.gz sha=d1b5e999db158c62fe8f7267a4476b035d8bd93b1a605bac24a3f0dd166e3316 ;;
+    *) die "unsupported platform: $(uname -s)/$(uname -m)" ;;
   esac
+  archive=node-v$NODE_VERSION-$archive
   case $archive in *.xz) command -v xz >/dev/null 2>&1 || die "install xz first" ;; esac
   say "downloading Node $NODE_VERSION"
   fetch "https://nodejs.org/dist/v$NODE_VERSION/$archive" "$tmp/$archive"
-  sha256_check "$tmp/$archive" "$sha" || die "Node download failed its sha256 check"
-  mkdir "$tmp/node"
+  [ "$(sha256 "$tmp/$archive")" = "$sha" ] || die "Node download failed its sha256 check"
+  mkdir -p "$tmp/node" "$CAMUS_HOME/node"
   tar -xf "$tmp/$archive" --strip-components=1 -C "$tmp/node"
-  mkdir -p "$CAMUS_HOME/node"
   mv "$tmp/node" "$node_dir"
 }
 
 install() {
   campaign=$1
   printf '%s' "$campaign" | grep -Eq '^[a-zA-Z0-9][a-zA-Z0-9_-]*$' || die "invalid campaign name: $campaign"
-  case $CAMUS_HOME in /*) ;; *) die "CAMUS_HOME must be an absolute path" ;; esac
-  case $CAMUS_HOME in *\'*) die "CAMUS_HOME must not contain a quote" ;; esac
-  for tool in curl tar python3; do
-    command -v "$tool" >/dev/null 2>&1 || die "install $tool first"
-  done
-
-  mkdir -p "$CAMUS_HOME"
-  tmp=$(mktemp -d "$CAMUS_HOME/.tmp.XXXXXX")
-  trap 'rm -rf "$tmp"' EXIT
-
+  setup
   case $MANIFEST in
     http://*|https://*) fetch "$MANIFEST" "$tmp/releases.json" ;;
     *) cp "$MANIFEST" "$tmp/releases.json" ;;
   esac
   read_release "$tmp/releases.json" "$campaign" > "$tmp/release"
-  { read -r version; read -r url; read -r sha256; read -r node; } < "$tmp/release"
-  [ "$node" = "$NODE_VERSION" ] || die "this release needs Node $node; update camusup"
+  { read -r version; read -r url; read -r sum; read -r node; } < "$tmp/release"
+  [ "$node" = "$NODE_VERSION" ] || die "this release needs Node $node; run camusup update"
 
   dest="$CAMUS_HOME/versions/$campaign/$version"
   if [ -e "$dest/camus" ]; then
-    [ "$(cat "$dest/.sha256" 2>/dev/null || true)" = "$sha256" ] \
-      || die "$campaign $version is installed with a different sha256 than the manifest lists"
+    [ "$(cat "$dest/.sha256")" = "$sum" ] || die "$campaign $version is installed with a different sha256 than the manifest lists"
   else
     say "downloading $campaign $version"
     fetch "$url" "$tmp/client.tar.gz"
-    sha256_check "$tmp/client.tar.gz" "$sha256" || die "release failed its sha256 check; nothing was installed"
+    [ "$(sha256 "$tmp/client.tar.gz")" = "$sum" ] || die "release failed its sha256 check; nothing was installed"
     mkdir "$tmp/client"
     tar -xzf "$tmp/client.tar.gz" -C "$tmp/client"
     [ -f "$tmp/client/camus" ] || die "release archive has no camus launcher"
-    printf '%s\n' "$sha256" > "$tmp/client/.sha256"
+    printf '%s\n' "$sum" > "$tmp/client/.sha256"
     mkdir -p "$CAMUS_HOME/versions/$campaign"
     rm -rf "$dest"
     mv "$tmp/client" "$dest"
   fi
-
   ensure_node
 
-  mkdir -p "$CAMUS_HOME/bin"
   {
     printf '#!/bin/sh\n'
     if [ -n "$node_dir" ]; then printf "PATH='%s/bin':\"\$PATH\"\nexport PATH\n" "$node_dir"; fi
@@ -148,31 +149,37 @@ install() {
   mv "$tmp/launcher" "$CAMUS_HOME/bin/camus"
   printf '%s %s\n' "$campaign" "$version" > "$tmp/active"
   mv "$tmp/active" "$CAMUS_HOME/active"
-
   say "$campaign $version is active"
-  case ":$PATH:" in
-    *":$CAMUS_HOME/bin:"*) ;;
-    *) say "add $CAMUS_HOME/bin to your PATH to run camus" ;;
-  esac
+  path_hint
 }
 
 list() {
   active=$(cat "$CAMUS_HOME/active" 2>/dev/null || true)
-  found=0
   for dir in "$CAMUS_HOME"/versions/*/*/; do
     [ -e "$dir/camus" ] || continue
-    found=1
-    version=$(basename "$dir")
-    campaign=$(basename "$(dirname "$dir")")
-    if [ "$campaign $version" = "$active" ]; then mark='*'; else mark=' '; fi
-    printf '%s %s %s\n' "$mark" "$campaign" "$version"
+    release="$(basename "$(dirname "$dir")") $(basename "$dir")"
+    if [ "$release" = "$active" ]; then mark='*'; else mark=' '; fi
+    printf '%s %s\n' "$mark" "$release"
   done
-  [ "$found" = 1 ] || say "nothing installed yet"
+}
+
+update() {
+  setup
+  fetch "$SELF_URL" "$tmp/camusup"
+  if [ "$(head -n 1 "$tmp/camusup")" != '#!/bin/sh' ] || ! sh -n "$tmp/camusup"; then
+    die "the downloaded camusup is not a valid script"
+  fi
+  chmod 755 "$tmp/camusup"
+  mv "$tmp/camusup" "$CAMUS_HOME/bin/camusup"
+  say "installed $("$CAMUS_HOME/bin/camusup" --version)"
+  path_hint
 }
 
 case ${1:-} in
   ''|-h|--help|help) usage ;;
+  -V|--version) echo "camusup $VERSION" ;;
   list) list ;;
+  update) update ;;
   -*) usage >&2; exit 2 ;;
   *) [ $# -eq 1 ] || { usage >&2; exit 2; }; install "$1" ;;
 esac
