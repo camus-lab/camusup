@@ -21,3 +21,7 @@ camusup update       # update camusup itself
 Each release is downloaded from the campaign's Hub and checked against the sha256 in [`releases.json`](releases.json). Nothing updates on its own.
 
 To uninstall, delete `~/.camus`.
+
+## License
+
+Licensed under either of [Apache License 2.0](LICENSE-APACHE) or [MIT](LICENSE-MIT), at your option.
