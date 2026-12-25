@@ -1,14 +1,14 @@
 {
   "alpen-statediff": {
-    "version": "2026-12-25.2",
-    "url": "https://camus-circle-packin.onrender.com/contributor/59961ba9ddbcee822be78c86119cecab4ec9bd29-65782e4a153d7220360729203070ca89e11a429ba4c254de305700af712334f6.tar.gz",
-    "sha256": "65782e4a153d7220360729203070ca89e11a429ba4c254de305700af712334f6",
+    "version": "2026-12-25.3",
+    "url": "https://camus-circle-packin.onrender.com/contributor/9ac093732364d6c5a2da4cbeae00c8707f44346c-c0688bc55de3f96ab8777c8567601837ba2ecf0f2e322ab27becf2954b85c897.tar.gz",
+    "sha256": "c0688bc55de3f96ab8777c8567601837ba2ecf0f2e322ab27becf2954b85c897",
     "node": "24.19.0"
   },
   "circle-packing": {
-    "version": "2026-12-25.3",
-    "url": "https://camus-circle-packin.onrender.com/contributor/59961ba9ddbcee822be78c86119cecab4ec9bd29-c69869cf5355fdf9796b6b6d004252ac20578824c4f91389200965a880e419f3.tar.gz",
-    "sha256": "c69869cf5355fdf9796b6b6d004252ac20578824c4f91389200965a880e419f3",
+    "version": "2026-12-25.4",
+    "url": "https://camus-circle-packin.onrender.com/contributor/9ac093732364d6c5a2da4cbeae00c8707f44346c-41d1796d5cd358aac337cd95ec8c4235c326d10d1748c4714c1b79e7aa3583e6.tar.gz",
+    "sha256": "41d1796d5cd358aac337cd95ec8c4235c326d10d1748c4714c1b79e7aa3583e6",
     "node": "24.19.0"
   }
 }
