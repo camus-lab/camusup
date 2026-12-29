@@ -1,14 +1,14 @@
 {
   "alpen-statediff": {
-    "version": "2026-12-29.1",
-    "url": "https://camushub.onrender.com/contributor/882adfdf83f025b58ecbccf3f05e7112331f66cf-0389b08faa20745bf0ff1b83c736cded48c94949f35b89e72301970d5496f1e7.tar.gz",
-    "sha256": "0389b08faa20745bf0ff1b83c736cded48c94949f35b89e72301970d5496f1e7",
+    "version": "2026-12-29.2",
+    "url": "https://camushub.onrender.com/contributor/09e8a7c4acfb8a870f8513efa4ccc567f7c5d420-abe0e4f3b6595a9b6fb98c51a6c312485af55ca5a4ca3c9804afd21c8fbe5ca8.tar.gz",
+    "sha256": "abe0e4f3b6595a9b6fb98c51a6c312485af55ca5a4ca3c9804afd21c8fbe5ca8",
     "node": "24.19.0"
   },
   "circle-packing": {
-    "version": "2026-12-29.1",
-    "url": "https://camushub.onrender.com/contributor/882adfdf83f025b58ecbccf3f05e7112331f66cf-cb79ce5a44d975075570dbbe583035eedbee2f70651c2c71599b346265af784c.tar.gz",
-    "sha256": "cb79ce5a44d975075570dbbe583035eedbee2f70651c2c71599b346265af784c",
+    "version": "2026-12-29.2",
+    "url": "https://camushub.onrender.com/contributor/09e8a7c4acfb8a870f8513efa4ccc567f7c5d420-20f9af22ca101d30b61f9c41b3660fbc2be61535cb8197f8306905f7ebce1f79.tar.gz",
+    "sha256": "20f9af22ca101d30b61f9c41b3660fbc2be61535cb8197f8306905f7ebce1f79",
     "node": "24.19.0"
   }
 }
