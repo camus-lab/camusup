@@ -112,6 +112,87 @@ ensure_node() {
   mv "$tmp/node" "$node_dir"
 }
 
+# The launcher always reads the same marker as "list". Serialize activation and
+# recover an interrupted join from the transaction ID in the atomic workspace file.
+write_launcher() {
+  cat > "$tmp/launcher" <<'PYTHON'
+#!/usr/bin/env python3
+import fcntl, json, os, re, subprocess, sys, tempfile, uuid
+from pathlib import Path
+
+script = Path(__file__).resolve()
+launch = script.name == "camus"
+home = script.parent.parent if launch else Path(sys.argv[1])
+active = home / "active"
+pending = home / "pending-join.json"
+
+def publish(path, value):
+    with tempfile.NamedTemporaryFile("w", dir=home, delete=False) as f:
+        f.write(value + "\n")
+        f.flush()
+        os.fsync(f.fileno())
+    try:
+        os.replace(f.name, path)
+    finally:
+        if os.path.exists(f.name):
+            os.unlink(f.name)
+
+def recover():
+    if not pending.exists():
+        return
+    txn = json.loads(pending.read_text())
+    try:
+        joined = json.loads(Path(txn["workspace"]).read_text())
+    except FileNotFoundError:
+        joined = {}
+    if joined.get("activationId") == txn["id"]:
+        publish(active, txn["release"])
+    pending.unlink()
+
+def client(release):
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]* [A-Za-z0-9][A-Za-z0-9._-]*", release):
+        sys.exit("camusup: no active release")
+    return str(home / "versions" / Path(*release.split()) / "camus")
+
+node = home / "node" / "NODE_PIN" / "bin"
+if (node / "node").is_file():
+    os.environ["PATH"] = str(node) + os.pathsep + os.environ.get("PATH", "")
+
+with (home / "activation.lock").open("a") as lock:
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    recover()
+    current = active.read_text().strip() if active.exists() else ""
+    if launch:
+        command = client(current)
+    elif len(sys.argv) == 2:
+        for file in sorted((home / "versions").glob("*/*/camus")):
+            release = file.parent.parent.name + " " + file.parent.name
+            print(("* " if current == release else "  ") + release)
+        sys.exit(0)
+    else:
+        release = sys.argv[2] + " " + sys.argv[3]
+        command = client(release)
+        os.replace(script, home / "bin" / "camus")
+        if len(sys.argv) > 4:
+            token = uuid.uuid4().hex
+            publish(pending, json.dumps(dict(id=token, release=release,
+                workspace=str(Path.cwd() / ".camus" / "joined.json"))))
+            result = subprocess.run([command, *sys.argv[4:]], env=dict(os.environ, CAMUSUP_ACTIVATION_ID=token),
+                                    pass_fds=(lock.fileno(),))
+            if result.returncode:
+                recover()
+                sys.exit(result.returncode)
+        publish(active, release)
+        if pending.exists():
+            pending.unlink()
+        sys.exit(0)
+os.execv(command, [command, *sys.argv[1:]])
+PYTHON
+  sed "s/NODE_PIN/$NODE_VERSION/" "$tmp/launcher" > "$tmp/pinned"
+  mv "$tmp/pinned" "$tmp/launcher"
+  chmod 755 "$tmp/launcher"
+}
+
 install() {
   campaign=$1
   printf '%s' "$campaign" | grep -Eq '^[a-zA-Z0-9][a-zA-Z0-9_-]*$' || die "invalid campaign name: $campaign"
@@ -141,12 +222,7 @@ install() {
   fi
   ensure_node
 
-  {
-    printf '#!/bin/sh\n'
-    if [ -n "$node_dir" ]; then printf "PATH='%s/bin':\"\$PATH\"\nexport PATH\n" "$node_dir"; fi
-    printf "exec '%s/camus' \"\$@\"\n" "$dest"
-  } > "$tmp/launcher"
-  chmod 755 "$tmp/launcher"
+  write_launcher
   # Do not change the active launcher if validation or registration fails.
   if [ "${2:-}" = join ]; then
     [ -f "$dest/JOIN_V1" ] && [ "$(cat "$dest/JOIN_V1")" = "$campaign" ] ||
@@ -160,23 +236,18 @@ install() {
     set -- join --init "$campaign${release:+@$release}" --hub "$hub"
     if [ -n "$rung" ]; then set -- "$@" --rung "$rung"; fi
     if [ -n "$run" ]; then set -- "$@" --run "$run"; fi
-    "$tmp/launcher" "$@"
+  else
+    set --
   fi
-  mv "$tmp/launcher" "$CAMUS_HOME/bin/camus"
-  printf '%s %s\n' "$campaign" "$version" > "$tmp/active"
-  mv "$tmp/active" "$CAMUS_HOME/active"
+  python3 -I "$tmp/launcher" "$CAMUS_HOME" "$campaign" "$version" "$@"
   say "$campaign $version is active"
   path_hint
 }
 
 list() {
-  active=$(cat "$CAMUS_HOME/active" 2>/dev/null || true)
-  for dir in "$CAMUS_HOME"/versions/*/*/; do
-    [ -e "$dir/camus" ] || continue
-    release="$(basename "$(dirname "$dir")") $(basename "$dir")"
-    if [ "$release" = "$active" ]; then mark='*'; else mark=' '; fi
-    printf '%s %s\n' "$mark" "$release"
-  done
+  setup
+  write_launcher
+  python3 -I "$tmp/launcher" "$CAMUS_HOME"
 }
 
 update() {

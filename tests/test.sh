@@ -131,5 +131,18 @@ check "failed join preserves launcher" sh -c "'$CAMUS_HOME/bin/camus' | grep -qx
 CAMUS_SERVER="http://127.0.0.1:$PORT/" expect "join forwards target" 0 "join --init demo@v1.0 --hub http://127.0.0.1:$PORT --rung low --run default" scoped join demo --release v1.0 --rung low --run default
 check "activate after join" grep -qx "demo 2026-01-04.1" "$CAMUS_HOME/active"
 
+# Exercise both sides of an interruption between workspace commit and marker replacement.
+printf '{"id":"attempt","release":"demo 2026-01-01.1","workspace":"%s/joined.json"}\n' "$work" > "$work/pending"
+echo '{"activationId":"earlier"}' > "$work/joined.json"
+cp "$work/pending" "$CAMUS_HOME/pending-join.json"
+expect "interruption before workspace commit keeps old version" 0 "* demo 2026-01-04.1" scoped list
+check "pre-commit journal cleared" test ! -e "$CAMUS_HOME/pending-join.json"
+echo '{"activationId":"attempt"}' > "$work/joined.json"
+cp "$work/pending" "$CAMUS_HOME/pending-join.json"
+check "launcher finishes interrupted workspace commit" sh -c "'$CAMUS_HOME/bin/camus' | grep -qx 'fake camus v24.19.0'"
+check "launcher and marker agree after recovery" grep -qx "demo 2026-01-01.1" "$CAMUS_HOME/active"
+check "post-commit journal cleared" test ! -e "$CAMUS_HOME/pending-join.json"
+expect "recovered release remains active" 0 "* demo 2026-01-01.1" scoped list
+
 echo "$passed passed, $failed failed"
 [ "$failed" = 0 ]
