@@ -89,6 +89,26 @@ path_hint() {
   esac
 }
 
+# Downloads may overlap. Publish a complete tree once and never replace a live client.
+publish_tree() {
+  python3 -I - "$CAMUS_HOME" "$1" "$2" "$3" "${4:-}" <<'PYTHON'
+import fcntl, os, sys
+from pathlib import Path
+
+home, staged, dest = map(Path, sys.argv[1:4])
+entry, digest = sys.argv[4:]
+with (home / "install.lock").open("a") as lock:
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    if (dest / entry).is_file():
+        if digest and (dest / ".sha256").read_text().strip() != digest:
+            sys.exit("camusup: already installed with a different sha256")
+        sys.exit(0)
+    if dest.exists():
+        os.rename(dest, staged.parent / "incomplete")
+    os.rename(staged, dest)
+PYTHON
+}
+
 # Sets node_dir to a managed Node, or leaves it empty when the right one is on PATH.
 ensure_node() {
   node_dir=
@@ -109,7 +129,7 @@ ensure_node() {
   [ "$(sha256 "$tmp/$archive")" = "$sha" ] || die "Node download failed its sha256 check"
   mkdir -p "$tmp/node" "$CAMUS_HOME/node"
   tar -xf "$tmp/$archive" --strip-components=1 -C "$tmp/node"
-  mv "$tmp/node" "$node_dir"
+  publish_tree "$tmp/node" "$node_dir" bin/node
 }
 
 # The launcher always reads the same marker as "list". Serialize activation and
@@ -154,9 +174,11 @@ def recover():
         os.replace(pending, home / "unresolved-join.json")
         print("camusup: could not confirm interrupted join. Kept previous selection. Rejoin in the affected workspace.", file=sys.stderr)
         return
-    if joined.get("activationId") == txn["id"]:
+    committed = joined.get("activationId") == txn["id"]
+    if committed:
         publish(active, txn["release"])
     pending.unlink()
+    return committed
 
 def client(release):
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]* [A-Za-z0-9][A-Za-z0-9._-]*", release):
@@ -188,12 +210,13 @@ with (home / "activation.lock").open("a") as lock:
                 workspace=str(Path.cwd() / ".camus" / "joined.json"))))
             result = subprocess.run([command, *sys.argv[4:]], env=dict(os.environ, CAMUSUP_ACTIVATION_ID=token),
                                     pass_fds=(lock.fileno(),))
+            committed = recover()
             if result.returncode:
-                recover()
                 sys.exit(result.returncode)
-        publish(active, release)
-        if pending.exists():
-            pending.unlink()
+            if not committed:
+                sys.exit("camusup: workspace did not commit this join. Rejoin before continuing.")
+        else:
+            publish(active, release)
         sys.exit(0)
 os.execv(command, [command, *sys.argv[1:]])
 PYTHON
@@ -226,8 +249,7 @@ install() {
     [ -f "$tmp/client/camus" ] || die "release archive has no camus launcher"
     printf '%s\n' "$sum" > "$tmp/client/.sha256"
     mkdir -p "$CAMUS_HOME/versions/$campaign"
-    rm -rf "$dest"
-    mv "$tmp/client" "$dest"
+    publish_tree "$tmp/client" "$dest" camus "$sum"
   fi
   ensure_node
 

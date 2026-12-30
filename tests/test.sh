@@ -112,11 +112,16 @@ check "rejected update keeps the script" cmp "$CAMUSUP" "$CAMUS_HOME/bin/camusup
 out=$(CAMUS_HOME="$work/piped" CAMUSUP_SELF_URL=http://127.0.0.1:$PORT/camusup "$SHELL_UNDER_TEST" -s -- update < "$CAMUSUP" 2>&1)
 check "piped install" test -x "$work/piped/bin/camusup"
 
+mkdir "$work/workspace"
+cd "$work/workspace" || exit 1
 echo demo > "$work/release/JOIN_V1"
 cat > "$work/release/camus" <<'EOF'
 #!/bin/sh
 echo "$*"
 [ "$*" != "join --init demo --hub http://127.0.0.1 --rung missing" ] || exit 7
+case "$*" in *uncommitted) exit 0 ;; esac
+mkdir -p .camus
+printf '{"activationId":"%s"}\n' "$CAMUSUP_ACTIVATION_ID" > .camus/joined.json
 EOF
 tar -czf "$work/web/join.tar.gz" -C "$work/release" camus JOIN_V1
 if command -v sha256sum >/dev/null 2>&1; then sum=$(sha256sum "$work/web/join.tar.gz"); else sum=$(shasum -a 256 "$work/web/join.tar.gz"); fi
@@ -125,6 +130,9 @@ CAMUS_SERVER=https://other.example expect "reject conflicting environment" 1 "CA
 CAMUS_SERVER=https://other.example expect "reject conflicting explicit hub" 1 "CAMUS_SERVER conflicts" scoped join demo --hub http://127.0.0.1
 unset CAMUS_SERVER
 check "conflict keeps launcher" grep -qx "demo 2026-01-01.1" "$CAMUS_HOME/active"
+expect "zero exit without workspace commit" 1 "did not commit" scoped join demo --rung uncommitted
+check "missing commit preserves active version" grep -qx "demo 2026-01-01.1" "$CAMUS_HOME/active"
+check "missing commit clears pending transaction" test ! -e "$CAMUS_HOME/pending-join.json"
 expect "join fails" 7 "" scoped join demo --hub http://127.0.0.1 --rung missing
 check "failed join preserves active version" grep -qx "demo 2026-01-01.1" "$CAMUS_HOME/active"
 check "failed join preserves launcher" sh -c "'$CAMUS_HOME/bin/camus' | grep -qx 'fake camus v24.19.0'"
@@ -158,6 +166,40 @@ for bad in '{' 'null' '[]'; do
   check "healthy workspace can launch" sh -c "'$CAMUS_HOME/bin/camus' | grep -qx 'fake camus v24.19.0'"
 done
 expect "healthy workspace can rejoin" 0 "is active" scoped join demo
+
+# Hold a second cache miss until the first install has completed. Its staged tree
+# must not replace the first install or remove files in use by the first client.
+mkdir "$work/shim"
+cat > "$work/shim/curl" <<'EOF'
+#!/bin/sh
+touch "$TEST_ROOT/waiting"
+i=0
+while [ "$i" -lt 200 ]; do
+  i=$((i + 1))
+  if [ -f "$TEST_ROOT/go" ]; then exec "$REAL_CURL" "$@"; fi
+  sleep 0.1
+done
+exit 1
+EOF
+chmod +x "$work/shim/curl"
+export CAMUS_HOME="$work/cold"
+REAL_CURL=$(command -v curl)
+export REAL_CURL
+TEST_ROOT="$work" PATH="$work/shim:$PATH" CAMUSUP_MANIFEST="$work/scoped.json" "$SHELL_UNDER_TEST" "$CAMUSUP" join demo > "$work/slow" 2>&1 &
+slow=$!
+i=0
+while [ "$i" -lt 200 ]; do
+  i=$((i + 1))
+  [ ! -f "$work/waiting" ] || break
+  sleep 0.05
+done
+check "two cold downloads overlap" test -f "$work/waiting"
+expect "first cold join" 0 "is active" scoped join demo
+dest="$CAMUS_HOME/versions/demo/2026-01-04.1"
+touch "$dest/in-use"
+touch "$work/go"
+check "second cold join" wait "$slow"
+check "existing installation preserved" test -f "$dest/in-use"
 
 echo "$passed passed, $failed failed"
 [ "$failed" = 0 ]
