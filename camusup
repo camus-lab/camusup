@@ -140,11 +140,20 @@ def publish(path, value):
 def recover():
     if not pending.exists():
         return
-    txn = json.loads(pending.read_text())
     try:
+        txn = json.loads(pending.read_text())
+        if not isinstance(txn, dict) or not all(isinstance(txn.get(k), str) and txn[k]
+                                                for k in ("workspace", "release", "id")):
+            raise ValueError("invalid activation journal")
         joined = json.loads(Path(txn["workspace"]).read_text())
-    except FileNotFoundError:
-        joined = {}
+        if not isinstance(joined, dict):
+            raise ValueError("invalid workspace selection")
+    except (ValueError, OSError):
+        # A broken workspace must not block commands in unrelated workspaces.
+        # Preserve the evidence and keep the last confirmed active version.
+        os.replace(pending, home / "unresolved-join.json")
+        print("camusup: could not confirm interrupted join. Kept previous selection. Rejoin in the affected workspace.", file=sys.stderr)
+        return
     if joined.get("activationId") == txn["id"]:
         publish(active, txn["release"])
     pending.unlink()

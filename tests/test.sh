@@ -144,5 +144,20 @@ check "launcher and marker agree after recovery" grep -qx "demo 2026-01-01.1" "$
 check "post-commit journal cleared" test ! -e "$CAMUS_HOME/pending-join.json"
 expect "recovered release remains active" 0 "* demo 2026-01-01.1" scoped list
 
+unset CAMUS_SERVER
+original_dir=$PWD
+mkdir -p "$work/broken-workspace/.camus"
+for bad in '{' 'null' '[]'; do
+  cd "$work/broken-workspace" || exit 1
+  echo "$bad" > .camus/joined.json
+  expect "failed switch with invalid workspace" 7 "Kept previous selection" scoped join demo --hub http://127.0.0.1 --rung missing
+  cd "$original_dir" || exit 1
+  check "quarantined invalid transaction" test -f "$CAMUS_HOME/unresolved-join.json"
+  check "no pending global transaction" test ! -e "$CAMUS_HOME/pending-join.json"
+  expect "healthy workspace can list" 0 "* demo 2026-01-01.1" scoped list
+  check "healthy workspace can launch" sh -c "'$CAMUS_HOME/bin/camus' | grep -qx 'fake camus v24.19.0'"
+done
+expect "healthy workspace can rejoin" 0 "is active" scoped join demo
+
 echo "$passed passed, $failed failed"
 [ "$failed" = 0 ]
