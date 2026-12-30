@@ -154,6 +154,9 @@ install() {
     if [ -z "$hub" ]; then
       hub=$(python3 -c 'import sys,urllib.parse; u=urllib.parse.urlsplit(sys.argv[1]); print(u.scheme+"://"+u.netloc)' "$url")
     fi
+    if [ -n "${CAMUS_SERVER:-}" ] && [ "${CAMUS_SERVER%/}" != "${hub%/}" ]; then
+      die "CAMUS_SERVER conflicts with the selected Hub; unset it or set it to the intended Hub before joining"
+    fi
     set -- join --init "$campaign${release:+@$release}" --hub "$hub"
     if [ -n "$rung" ]; then set -- "$@" --rung "$rung"; fi
     if [ -n "$run" ]; then set -- "$@" --run "$run"; fi

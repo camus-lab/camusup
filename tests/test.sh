@@ -7,6 +7,7 @@ CAMUSUP=$(cd "$(dirname "$0")/.." && pwd)/camusup
 PORT=${CAMUSUP_TEST_PORT:-8765}
 work=$(mktemp -d)
 work=$(cd "$work" && pwd -P)
+unset CAMUS_SERVER
 export CAMUS_HOME="$work/home"
 passed=0 failed=0
 
@@ -120,10 +121,14 @@ EOF
 tar -czf "$work/web/join.tar.gz" -C "$work/release" camus JOIN_V1
 if command -v sha256sum >/dev/null 2>&1; then sum=$(sha256sum "$work/web/join.tar.gz"); else sum=$(shasum -a 256 "$work/web/join.tar.gz"); fi
 manifest scoped 2026-01-04.1 "http://127.0.0.1:$PORT/join.tar.gz" "${sum%% *}" 24.19.0
+CAMUS_SERVER=https://other.example expect "reject conflicting environment" 1 "CAMUS_SERVER conflicts" scoped join demo
+CAMUS_SERVER=https://other.example expect "reject conflicting explicit hub" 1 "CAMUS_SERVER conflicts" scoped join demo --hub http://127.0.0.1
+unset CAMUS_SERVER
+check "conflict keeps launcher" grep -qx "demo 2026-01-01.1" "$CAMUS_HOME/active"
 expect "join fails" 7 "" scoped join demo --hub http://127.0.0.1 --rung missing
 check "failed join preserves active version" grep -qx "demo 2026-01-01.1" "$CAMUS_HOME/active"
 check "failed join preserves launcher" sh -c "'$CAMUS_HOME/bin/camus' | grep -qx 'fake camus v24.19.0'"
-expect "join forwards target" 0 "join --init demo@v1.0 --hub http://127.0.0.1:$PORT --rung low --run default" scoped join demo --release v1.0 --rung low --run default
+CAMUS_SERVER="http://127.0.0.1:$PORT/" expect "join forwards target" 0 "join --init demo@v1.0 --hub http://127.0.0.1:$PORT --rung low --run default" scoped join demo --release v1.0 --rung low --run default
 check "activate after join" grep -qx "demo 2026-01-04.1" "$CAMUS_HOME/active"
 
 echo "$passed passed, $failed failed"
