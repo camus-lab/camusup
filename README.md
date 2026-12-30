@@ -13,6 +13,16 @@ Then add `~/.camus/bin` to your `PATH`. Needs `curl`, `tar` and `python3` on mac
 ## Usage
 
 ```sh
+camusup join alpen-statediff --rung public
+camus next
+camus release
+camusup join circle-packing --rung n26
+camus next
+```
+
+Run both joins in the same directory to reuse your workspace identity. Join needs a compatible campaign archive and Hub. It uses the archive origin by default. Set `--hub <url>` to select a Hub or add `--release v1.0 --run default` to require a specific run. If validation or registration fails, the previous launcher stays active. The launcher is shared across workspaces, so rejoin when returning to a workspace that needs another client.
+
+```sh
 camusup <campaign>   # install or update a campaign's CLI and make it active
 camusup list         # show installed releases
 camusup update       # update camusup itself

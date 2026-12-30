@@ -2,7 +2,7 @@
 # camusup: install and update the Camus contributor CLI.
 set -eu
 
-VERSION=0.1.0
+VERSION=0.2.0
 NODE_VERSION=24.19.0
 CAMUS_HOME=${CAMUS_HOME:-"$HOME/.camus"}
 MANIFEST=${CAMUSUP_MANIFEST:-https://raw.githubusercontent.com/camus-lab/camusup/main/releases.json}
@@ -15,6 +15,7 @@ usage() {
   cat <<EOF
 camusup $VERSION
   camusup <campaign>   install or update a campaign's CLI and make it active
+  camusup join <campaign> [--rung <id>] [--hub <url>] [--release v1.x] [--run <id>]
   camusup list         show installed releases
   camusup update       update camusup itself
 EOF
@@ -146,6 +147,18 @@ install() {
     printf "exec '%s/camus' \"\$@\"\n" "$dest"
   } > "$tmp/launcher"
   chmod 755 "$tmp/launcher"
+  # Do not change the active launcher if validation or registration fails.
+  if [ "${2:-}" = join ]; then
+    [ -f "$dest/JOIN_V1" ] && [ "$(cat "$dest/JOIN_V1")" = "$campaign" ] ||
+      die "this release does not support workspace join; publish a compatible client first"
+    if [ -z "$hub" ]; then
+      hub=$(python3 -c 'import sys,urllib.parse; u=urllib.parse.urlsplit(sys.argv[1]); print(u.scheme+"://"+u.netloc)' "$url")
+    fi
+    set -- join --init "$campaign${release:+@$release}" --hub "$hub"
+    if [ -n "$rung" ]; then set -- "$@" --rung "$rung"; fi
+    if [ -n "$run" ]; then set -- "$@" --run "$run"; fi
+    "$tmp/launcher" "$@"
+  fi
   mv "$tmp/launcher" "$CAMUS_HOME/bin/camus"
   printf '%s %s\n' "$campaign" "$version" > "$tmp/active"
   mv "$tmp/active" "$CAMUS_HOME/active"
@@ -178,6 +191,24 @@ update() {
 case ${1:-} in
   ''|-h|--help|help) usage ;;
   -V|--version) echo "camusup $VERSION" ;;
+  join)
+    [ "$#" -ge 2 ] || { usage >&2; exit 2; }
+    name=$2
+    shift 2
+    hub="" rung="" release="" run=""
+    while [ "$#" -gt 0 ]; do
+      case ${2:-} in ''|-*) die "missing value for $1" ;; esac
+      case $1 in
+        --hub) [ -z "$hub" ] || die "duplicate hub"; hub=$2 ;;
+        --rung) [ -z "$rung" ] || die "duplicate rung"; rung=$2 ;;
+        --release) [ -z "$release" ] || die "duplicate release"; release=$2 ;;
+        --run) [ -z "$run" ] || die "duplicate run"; run=$2 ;;
+        *) die "unknown join option: $1" ;;
+      esac
+      shift 2
+    done
+    [ -z "$run" ] || [ -n "$release" ] || die "--run requires --release"
+    install "$name" join ;;
   list) list ;;
   update) update ;;
   -*) usage >&2; exit 2 ;;

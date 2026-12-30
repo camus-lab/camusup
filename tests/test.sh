@@ -84,6 +84,11 @@ check "no temp directories left" sh -c "! ls -A '$CAMUS_HOME' | grep -q '^\.tmp'
 
 expect "install" 0 "demo 2026-01-01.1 is active" good demo
 check "installed cli runs on the pinned node" sh -c "'$CAMUS_HOME/bin/camus' | grep -qx 'fake camus v24.19.0'"
+expect "no silent legacy join" 1 "does not support workspace join" good join demo
+expect "reject duplicate campaign options" 1 "duplicate rung" good join demo --rung low --rung high
+expect "flag is not a hub" 1 "missing value for --hub" good join demo --hub --help
+expect "flag is not a rung" 1 "missing value for --rung" good join demo --rung -h
+expect "run requires release" 1 "requires --release" good join demo --run experiment
 expect "reinstall" 0 "is active" good demo
 check "reinstall downloads nothing" sh -c "! CAMUSUP_MANIFEST='$work/good.json' '$SHELL_UNDER_TEST' '$CAMUSUP' demo | grep -q downloading"
 expect "same version with another sha256" 1 "different sha256" changed demo
@@ -105,6 +110,21 @@ CAMUSUP_SELF_URL=http://127.0.0.1:$PORT/broken expect "self update rejects a non
 check "rejected update keeps the script" cmp "$CAMUSUP" "$CAMUS_HOME/bin/camusup"
 out=$(CAMUS_HOME="$work/piped" CAMUSUP_SELF_URL=http://127.0.0.1:$PORT/camusup "$SHELL_UNDER_TEST" -s -- update < "$CAMUSUP" 2>&1)
 check "piped install" test -x "$work/piped/bin/camusup"
+
+echo demo > "$work/release/JOIN_V1"
+cat > "$work/release/camus" <<'EOF'
+#!/bin/sh
+echo "$*"
+[ "$*" != "join --init demo --hub http://127.0.0.1 --rung missing" ] || exit 7
+EOF
+tar -czf "$work/web/join.tar.gz" -C "$work/release" camus JOIN_V1
+if command -v sha256sum >/dev/null 2>&1; then sum=$(sha256sum "$work/web/join.tar.gz"); else sum=$(shasum -a 256 "$work/web/join.tar.gz"); fi
+manifest scoped 2026-01-04.1 "http://127.0.0.1:$PORT/join.tar.gz" "${sum%% *}" 24.19.0
+expect "join fails" 7 "" scoped join demo --hub http://127.0.0.1 --rung missing
+check "failed join preserves active version" grep -qx "demo 2026-01-01.1" "$CAMUS_HOME/active"
+check "failed join preserves launcher" sh -c "'$CAMUS_HOME/bin/camus' | grep -qx 'fake camus v24.19.0'"
+expect "join forwards target" 0 "join --init demo@v1.0 --hub http://127.0.0.1:$PORT --rung low --run default" scoped join demo --release v1.0 --rung low --run default
+check "activate after join" grep -qx "demo 2026-01-04.1" "$CAMUS_HOME/active"
 
 echo "$passed passed, $failed failed"
 [ "$failed" = 0 ]
