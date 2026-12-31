@@ -76,7 +76,7 @@ try:
     data = json.loads(raw.decode("utf8"), object_pairs_hook=unique)
 except (UnicodeError, ValueError):
     sys.exit("camusup: invalid join descriptor")
-fields = {"schemaVersion", "hub", "campaignId", "rung", "release", "run",
+fields = {"schemaVersion", "hub", "campaignId", "rung", "release", "run", "runIncarnation",
           "evaluationRevision", "archiveUrl", "archiveSha256", "clientRevision"}
 if not isinstance(data, dict) or set(data) != fields or data["schemaVersion"] != 1 or isinstance(data["schemaVersion"], bool):
     sys.exit("camusup: unsupported join descriptor")
@@ -85,6 +85,7 @@ checks = {
     "rung": r"[A-Za-z0-9][A-Za-z0-9._-]*",
     "release": r"unversioned|v1\.(?:0|[1-9][0-9]{0,3})",
     "run": r"[a-z0-9][a-z0-9_-]{0,47}",
+    "runIncarnation": r"[a-f0-9]{32}",
     "evaluationRevision": r"[a-f0-9]{64}",
     "archiveSha256": r"[a-f0-9]{64}",
     "clientRevision": r"[a-f0-9]{40}",

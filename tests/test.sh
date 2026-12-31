@@ -146,14 +146,16 @@ mkdir -p "$work/web/contributor"
 cp "$work/web/join.tar.gz" "$work/web/contributor/$revision-$sum.tar.gz"
 # Each fixture uses the same archive with a different immutable campaign target.
 join_target() {
-  python3 - "$work/web" "$PORT" "$revision" "$sum" "$1" "${2:-$sum}" "${3:-}" "${4:-}" "${5:-v1.0}" <<'PYTARGET'
+  python3 - "$work/web" "$PORT" "$revision" "$sum" "$1" "${2:-$sum}" "${3:-}" "${4:-}" "${5:-v1.0}" "${6:-cccccccccccccccccccccccccccccccc}" <<'PYTARGET'
 import hashlib, json, pathlib, sys
-root, port, revision, actual_sha, rung, archive_sha, archive_url, hub, release = sys.argv[1:]
+root, port, revision, actual_sha, rung, archive_sha, archive_url, hub, release, incarnation = sys.argv[1:]
 origin = f"http://127.0.0.1:{port}"
 data = dict(schemaVersion=1, hub=hub or origin, campaignId="demo", rung=rung,
-            release=release, run="default", evaluationRevision="b"*64,
+            release=release, run="default", runIncarnation=incarnation, evaluationRevision="b"*64,
             archiveUrl=archive_url or f"{origin}/contributor/{revision}-{archive_sha}.tar.gz",
             archiveSha256=archive_sha, clientRevision=revision)
+if incarnation == "omit":
+    del data["runIncarnation"]
 raw = json.dumps(data, separators=(",", ":")).encode()
 digest = hashlib.sha256(raw).hexdigest()
 path = pathlib.Path(root) / "api/v1/join-targets" / f"{digest}.json"
@@ -166,6 +168,8 @@ join_low=$(join_target low)
 join_missing=$(join_target missing)
 join_uncommitted=$(join_target uncommitted)
 join_unversioned=$(join_target low "$sum" "" "" unversioned)
+join_bad_incarnation=$(join_target low "$sum" "" "" v1.0 invalid)
+join_missing_incarnation=$(join_target low "$sum" "" "" v1.0 omit)
 join_other_hub=$(join_target low "$sum" "" https://other.example)
 join_other_archive=$(join_target low "$sum" "https://other.example/contributor/$revision-$sum.tar.gz")
 bad_sum=$(printf '%064d' 0)
@@ -177,6 +181,8 @@ retired_id=$(python3 -c "print('2'*64)")
 mkdir "$work/web/api/v1/join-targets/$redirect_id.json"
 printf ' ' >> "$work/web/api/v1/join-targets/${join_tampered##*/}"
 expect "reject wrong archive digest" 1 "failed its sha256 check" good join "$join_bad_archive"
+expect "reject invalid run incarnation" 1 "invalid join target field" good join "$join_bad_incarnation"
+expect "reject missing run incarnation" 1 "unsupported join descriptor" good join "$join_missing_incarnation"
 expect "reject tampered descriptor" 1 "descriptor digest mismatch" good join "$join_tampered"
 CAMUS_SERVER=https://other.example expect "reject conflicting environment" 1 "CAMUS_SERVER conflicts" good join "$join_low"
 unset CAMUS_SERVER
