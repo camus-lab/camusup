@@ -15,7 +15,7 @@ usage() {
   cat <<EOF
 camusup $VERSION
   camusup <campaign>   install or update a campaign's CLI and make it active
-  camusup join <campaign> [--rung <id>] [--hub <url>] [--release v1.x] [--run <id>]
+  camusup join <https://hub/api/v1/join-targets/<sha256>.json>
   camusup list         show installed releases
   camusup update       update camusup itself
 EOF
@@ -28,6 +28,79 @@ fetch() {
     http://127.0.0.1[:/]*|http://localhost[:/]*) curl -fsS "$1" -o "$2" ;;
     *) die "refusing a URL that is not HTTPS: $1" ;;
   esac
+}
+
+# Join descriptors and archives must be fetched from their exact origin.
+fetch_exact() {
+  status=
+  case $1 in
+    https://*) status=$(curl -sS --proto '=https' --max-redirs 0 --retry 3 -w '%{http_code}' "$1" -o "$2") ;;
+    http://127.0.0.1[:/]*|http://localhost[:/]*) status=$(curl -sS --max-redirs 0 -w '%{http_code}' "$1" -o "$2") ;;
+    *) die "refusing a join URL that is not HTTPS: $1" ;;
+  esac
+  [ "$status" != 410 ] || die "run unavailable; open the intended run page for a new join URL"
+  [ "$status" = 200 ] || die "join URL returned HTTP $status instead of its pinned content"
+}
+
+target_url() {
+  python3 -I - "$1" <<'PY'
+import re, sys
+from urllib.parse import urlsplit
+url = urlsplit(sys.argv[1])
+valid = url.scheme == "https" or (url.scheme == "http" and url.hostname in ("127.0.0.1", "localhost"))
+match = re.fullmatch(r"/api/v1/join-targets/([a-f0-9]{64})\.json", url.path)
+if not valid or not url.hostname or url.username or url.password or url.query or url.fragment or not match:
+    sys.exit("camusup: expected an exact immutable Hub join URL")
+print(url.scheme + "://" + url.netloc)
+print(match.group(1))
+PY
+}
+
+# Print campaign, rung, release, run, evaluator, archive URL, archive hash and revision.
+read_target() {
+  python3 -I - "$1" "$2" "$3" <<'PY'
+import hashlib, json, re, sys
+from pathlib import Path
+from urllib.parse import urlsplit
+raw = Path(sys.argv[1]).read_bytes()
+if hashlib.sha256(raw).hexdigest() != sys.argv[3]:
+    sys.exit("camusup: join descriptor digest mismatch")
+def unique(pairs):
+    value = {}
+    for key, item in pairs:
+        if key in value:
+            raise ValueError("duplicate descriptor field")
+        value[key] = item
+    return value
+try:
+    data = json.loads(raw.decode("utf8"), object_pairs_hook=unique)
+except (UnicodeError, ValueError):
+    sys.exit("camusup: invalid join descriptor")
+fields = {"schemaVersion", "hub", "campaignId", "rung", "release", "run",
+          "evaluationRevision", "archiveUrl", "archiveSha256", "clientRevision"}
+if not isinstance(data, dict) or set(data) != fields or data["schemaVersion"] != 1 or isinstance(data["schemaVersion"], bool):
+    sys.exit("camusup: unsupported join descriptor")
+checks = {
+    "campaignId": r"[A-Za-z0-9][A-Za-z0-9_-]*",
+    "rung": r"[A-Za-z0-9][A-Za-z0-9._-]*",
+    "release": r"unversioned|v1\.(?:0|[1-9][0-9]{0,3})",
+    "run": r"[a-z0-9][a-z0-9_-]{0,47}",
+    "evaluationRevision": r"[a-f0-9]{64}",
+    "archiveSha256": r"[a-f0-9]{64}",
+    "clientRevision": r"[a-f0-9]{40}",
+}
+if any(not isinstance(data[k], str) or not re.fullmatch(rule, data[k]) for k, rule in checks.items()):
+    sys.exit("camusup: invalid join target field")
+origin = sys.argv[2]
+archive = urlsplit(data["archiveUrl"])
+if data["hub"] != origin or archive.scheme + "://" + archive.netloc != origin or archive.username or archive.password or archive.query or archive.fragment:
+    sys.exit("camusup: join descriptor points to another Hub")
+if archive.path != f"/contributor/{data['clientRevision']}-{data['archiveSha256']}.tar.gz":
+    sys.exit("camusup: join archive path differs from pinned digest")
+for key in ("campaignId", "rung", "release", "run", "evaluationRevision",
+            "archiveUrl", "archiveSha256", "clientRevision"):
+    print(data[key])
+PY
 }
 
 sha256() {
@@ -237,16 +310,42 @@ install() {
   { read -r version; read -r url; read -r sum; read -r node; } < "$tmp/release"
   [ "$node" = "$NODE_VERSION" ] || die "this release needs Node $node; run camusup update"
 
+  target_id='' archive_exact='' release='' rung='' run='' hub=''
+  install_selected
+}
+
+join_url() {
+  [ "$#" -eq 1 ] || { usage >&2; exit 2; }
+  setup
+  target_url "$1" > "$tmp/target-url"
+  { read -r hub; read -r target_id; } < "$tmp/target-url"
+  fetch_exact "$1" "$tmp/target.json"
+  read_target "$tmp/target.json" "$hub" "$target_id" > "$tmp/target-fields"
+  { read -r campaign; read -r rung; read -r release; read -r run;
+    read -r evaluation_revision; read -r url; read -r sum; read -r version; } < "$tmp/target-fields"
+  [ -n "$evaluation_revision" ] || die "join target has no evaluator revision"
+  archive_exact=1
+  install_selected
+}
+
+install_selected() {
+
   dest="$CAMUS_HOME/versions/$campaign/$version"
   if [ -e "$dest/camus" ]; then
-    [ "$(cat "$dest/.sha256")" = "$sum" ] || die "$campaign $version is installed with a different sha256 than the manifest lists"
+    [ "$(cat "$dest/.sha256")" = "$sum" ] || die "$campaign $version is installed with a different archive sha256"
   else
     say "downloading $campaign $version"
-    fetch "$url" "$tmp/client.tar.gz"
+    if [ -n "$archive_exact" ]; then fetch_exact "$url" "$tmp/client.tar.gz"; else fetch "$url" "$tmp/client.tar.gz"; fi
     [ "$(sha256 "$tmp/client.tar.gz")" = "$sum" ] || die "release failed its sha256 check; nothing was installed"
     mkdir "$tmp/client"
     tar -xzf "$tmp/client.tar.gz" -C "$tmp/client"
     [ -f "$tmp/client/camus" ] || die "release archive has no camus launcher"
+    if [ -n "$target_id" ]; then
+      [ -f "$tmp/client/JOIN_V1" ] && [ "$(cat "$tmp/client/JOIN_V1")" = "$campaign" ] ||
+        die "join archive does not support this campaign"
+      [ -f "$tmp/client/REVISION" ] && [ "$(cat "$tmp/client/REVISION")" = "$version" ] ||
+        die "join archive revision differs from the descriptor"
+    fi
     printf '%s\n' "$sum" > "$tmp/client/.sha256"
     mkdir -p "$CAMUS_HOME/versions/$campaign"
     publish_tree "$tmp/client" "$dest" camus "$sum"
@@ -255,18 +354,20 @@ install() {
 
   write_launcher
   # Do not change the active launcher if validation or registration fails.
-  if [ "${2:-}" = join ]; then
+  if [ -n "$target_id" ]; then
     [ -f "$dest/JOIN_V1" ] && [ "$(cat "$dest/JOIN_V1")" = "$campaign" ] ||
       die "this release does not support workspace join; publish a compatible client first"
-    if [ -z "$hub" ]; then
-      hub=$(python3 -c 'import sys,urllib.parse; u=urllib.parse.urlsplit(sys.argv[1]); print(u.scheme+"://"+u.netloc)' "$url")
-    fi
+    [ -f "$dest/REVISION" ] && [ "$(cat "$dest/REVISION")" = "$version" ] ||
+      die "installed client revision differs from join descriptor"
     if [ -n "${CAMUS_SERVER:-}" ] && [ "${CAMUS_SERVER%/}" != "${hub%/}" ]; then
       die "CAMUS_SERVER conflicts with the selected Hub; unset it or set it to the intended Hub before joining"
     fi
-    set -- join --init "$campaign${release:+@$release}" --hub "$hub"
-    if [ -n "$rung" ]; then set -- "$@" --rung "$rung"; fi
-    if [ -n "$run" ]; then set -- "$@" --run "$run"; fi
+    selected=$campaign
+    [ "$release" = unversioned ] || selected="$campaign@$release"
+    set -- join --init "$selected" --hub "$hub" --rung "$rung"
+    [ "$release" = unversioned ] || set -- "$@" --run "$run"
+    set -- "$@" --target-id "$target_id"
+    export CAMUSUP_ARCHIVE_SHA256="$sum"
   else
     set --
   fi
@@ -297,23 +398,8 @@ case ${1:-} in
   ''|-h|--help|help) usage ;;
   -V|--version) echo "camusup $VERSION" ;;
   join)
-    [ "$#" -ge 2 ] || { usage >&2; exit 2; }
-    name=$2
-    shift 2
-    hub="" rung="" release="" run=""
-    while [ "$#" -gt 0 ]; do
-      case ${2:-} in ''|-*) die "missing value for $1" ;; esac
-      case $1 in
-        --hub) [ -z "$hub" ] || die "duplicate hub"; hub=$2 ;;
-        --rung) [ -z "$rung" ] || die "duplicate rung"; rung=$2 ;;
-        --release) [ -z "$release" ] || die "duplicate release"; release=$2 ;;
-        --run) [ -z "$run" ] || die "duplicate run"; run=$2 ;;
-        *) die "unknown join option: $1" ;;
-      esac
-      shift 2
-    done
-    [ -z "$run" ] || [ -n "$release" ] || die "--run requires --release"
-    install "$name" join ;;
+    shift
+    join_url "$@" ;;
   list) list ;;
   update) update ;;
   -*) usage >&2; exit 2 ;;

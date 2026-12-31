@@ -21,7 +21,23 @@ if command -v sha256sum >/dev/null 2>&1; then sum=$(sha256sum "$work/web/client.
 sum=${sum%% *}
 url=http://127.0.0.1:$PORT/client.tar.gz
 
-(cd "$work/web" && exec python3 -m http.server "$PORT" --bind 127.0.0.1 >/dev/null 2>&1) &
+cat > "$work/server.py" <<'PYSERVER'
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+import sys
+
+class Handler(SimpleHTTPRequestHandler):
+    def do_GET(self):
+        if self.path == "/api/v1/join-targets/" + "2" * 64 + ".json":
+            self.send_error(410, "run unavailable")
+            return
+        super().do_GET()
+
+    def log_message(self, *_args):
+        pass
+
+ThreadingHTTPServer(("127.0.0.1", int(sys.argv[1])), Handler).serve_forever()
+PYSERVER
+(cd "$work/web" && exec python3 "$work/server.py" "$PORT" >/dev/null 2>&1) &
 server=$!
 trap 'kill $server 2>/dev/null; wait $server 2>/dev/null; rm -rf "$work"' EXIT
 sleep 1
@@ -85,14 +101,11 @@ check "no temp directories left" sh -c "! ls -A '$CAMUS_HOME' | grep -q '^\.tmp'
 
 expect "install" 0 "demo 2026-01-01.1 is active" good demo
 check "installed cli runs on the pinned node" sh -c "'$CAMUS_HOME/bin/camus' | grep -qx 'fake camus v24.19.0'"
-expect "no silent legacy join" 1 "does not support workspace join" good join demo
-expect "reject duplicate campaign options" 1 "duplicate rung" good join demo --rung low --rung high
-expect "flag is not a hub" 1 "missing value for --hub" good join demo --hub --help
-expect "flag is not a rung" 1 "missing value for --rung" good join demo --rung -h
-expect "run requires release" 1 "requires --release" good join demo --run experiment
+expect "directory cannot join a workspace" 1 "exact immutable Hub join URL" good join demo
+expect "join rejects selector flags" 2 "camusup join" good join demo --rung low
 expect "reinstall" 0 "is active" good demo
 check "reinstall downloads nothing" sh -c "! CAMUSUP_MANIFEST='$work/good.json' '$SHELL_UNDER_TEST' '$CAMUSUP' demo | grep -q downloading"
-expect "same version with another sha256" 1 "different sha256" changed demo
+expect "same version with another sha256" 1 "different archive sha256" changed demo
 expect "newer version" 0 "demo 2026-01-02.1 is active" newer demo
 expect "list marks the active release" 0 "* demo 2026-01-02.1" good list
 expect "list keeps the older release" 0 "  demo 2026-01-01.1" good list
@@ -114,43 +127,91 @@ check "piped install" test -x "$work/piped/bin/camusup"
 
 mkdir "$work/workspace"
 cd "$work/workspace" || exit 1
-echo demo > "$work/release/JOIN_V1"
+revision=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+printf '%s\n' demo > "$work/release/JOIN_V1"
+printf '%s\n' "$revision" > "$work/release/REVISION"
 cat > "$work/release/camus" <<'EOF'
 #!/bin/sh
+[ "$CAMUSUP_ARCHIVE_SHA256" = "$EXPECTED_ARCHIVE_SHA256" ] || exit 8
 echo "$*"
-[ "$*" != "join --init demo --hub http://127.0.0.1 --rung missing" ] || exit 7
-case "$*" in *uncommitted) exit 0 ;; esac
+case "$*" in *'--rung missing '*) exit 7 ;; *'--rung uncommitted '*) exit 0 ;; esac
 mkdir -p .camus
 printf '{"activationId":"%s"}\n' "$CAMUSUP_ACTIVATION_ID" > .camus/joined.json
 EOF
-tar -czf "$work/web/join.tar.gz" -C "$work/release" camus JOIN_V1
+tar -czf "$work/web/join.tar.gz" -C "$work/release" camus JOIN_V1 REVISION
 if command -v sha256sum >/dev/null 2>&1; then sum=$(sha256sum "$work/web/join.tar.gz"); else sum=$(shasum -a 256 "$work/web/join.tar.gz"); fi
-manifest scoped 2026-01-04.1 "http://127.0.0.1:$PORT/join.tar.gz" "${sum%% *}" 24.19.0
-CAMUS_SERVER=https://other.example expect "reject conflicting environment" 1 "CAMUS_SERVER conflicts" scoped join demo
-CAMUS_SERVER=https://other.example expect "reject conflicting explicit hub" 1 "CAMUS_SERVER conflicts" scoped join demo --hub http://127.0.0.1
+sum=${sum%% *}
+export EXPECTED_ARCHIVE_SHA256="$sum"
+mkdir -p "$work/web/contributor"
+cp "$work/web/join.tar.gz" "$work/web/contributor/$revision-$sum.tar.gz"
+# Each fixture uses the same archive with a different immutable campaign target.
+join_target() {
+  python3 - "$work/web" "$PORT" "$revision" "$sum" "$1" "${2:-$sum}" "${3:-}" "${4:-}" "${5:-v1.0}" <<'PYTARGET'
+import hashlib, json, pathlib, sys
+root, port, revision, actual_sha, rung, archive_sha, archive_url, hub, release = sys.argv[1:]
+origin = f"http://127.0.0.1:{port}"
+data = dict(schemaVersion=1, hub=hub or origin, campaignId="demo", rung=rung,
+            release=release, run="default", evaluationRevision="b"*64,
+            archiveUrl=archive_url or f"{origin}/contributor/{revision}-{archive_sha}.tar.gz",
+            archiveSha256=archive_sha, clientRevision=revision)
+raw = json.dumps(data, separators=(",", ":")).encode()
+digest = hashlib.sha256(raw).hexdigest()
+path = pathlib.Path(root) / "api/v1/join-targets" / f"{digest}.json"
+path.parent.mkdir(parents=True, exist_ok=True)
+path.write_bytes(raw)
+print(f"{origin}/api/v1/join-targets/{digest}.json")
+PYTARGET
+}
+join_low=$(join_target low)
+join_missing=$(join_target missing)
+join_uncommitted=$(join_target uncommitted)
+join_unversioned=$(join_target low "$sum" "" "" unversioned)
+join_other_hub=$(join_target low "$sum" "" https://other.example)
+join_other_archive=$(join_target low "$sum" "https://other.example/contributor/$revision-$sum.tar.gz")
+bad_sum=$(printf '%064d' 0)
+cp "$work/web/join.tar.gz" "$work/web/contributor/$revision-$bad_sum.tar.gz"
+join_bad_archive=$(join_target low "$bad_sum")
+join_tampered=$(join_target tampered)
+redirect_id=$(printf '%064d' 1)
+retired_id=$(python3 -c "print('2'*64)")
+mkdir "$work/web/api/v1/join-targets/$redirect_id.json"
+printf ' ' >> "$work/web/api/v1/join-targets/${join_tampered##*/}"
+expect "reject wrong archive digest" 1 "failed its sha256 check" good join "$join_bad_archive"
+expect "reject tampered descriptor" 1 "descriptor digest mismatch" good join "$join_tampered"
+CAMUS_SERVER=https://other.example expect "reject conflicting environment" 1 "CAMUS_SERVER conflicts" good join "$join_low"
 unset CAMUS_SERVER
 check "conflict keeps launcher" grep -qx "demo 2026-01-01.1" "$CAMUS_HOME/active"
-expect "zero exit without workspace commit" 1 "did not commit" scoped join demo --rung uncommitted
+expect "reject another Hub in descriptor" 1 "another Hub" good join "$join_other_hub"
+expect "reject another archive origin" 1 "another Hub" good join "$join_other_archive"
+expect "reject redirect from join URL" 1 "returned HTTP 301" good join "http://127.0.0.1:$PORT/api/v1/join-targets/$redirect_id.json"
+expect "reject any-campaign selector" 1 "exact immutable Hub join URL" good join --any-campaign
+expect "retired run is unavailable" 1 "run unavailable" good join "http://127.0.0.1:$PORT/api/v1/join-targets/$retired_id.json"
+expect "reject missing target" 1 "returned HTTP 404" good join "http://127.0.0.1:$PORT/api/v1/join-targets/$bad_sum.json"
+expect "reject directory as join URL" 1 "exact immutable Hub join URL" good join "http://127.0.0.1:$PORT/join.txt"
+expect "zero exit without workspace commit" 1 "did not commit" good join "$join_uncommitted"
 check "missing commit preserves active version" grep -qx "demo 2026-01-01.1" "$CAMUS_HOME/active"
 check "missing commit clears pending transaction" test ! -e "$CAMUS_HOME/pending-join.json"
-expect "join fails" 7 "" scoped join demo --hub http://127.0.0.1 --rung missing
+expect "join fails" 7 "" good join "$join_missing"
 check "failed join preserves active version" grep -qx "demo 2026-01-01.1" "$CAMUS_HOME/active"
 check "failed join preserves launcher" sh -c "'$CAMUS_HOME/bin/camus' | grep -qx 'fake camus v24.19.0'"
-CAMUS_SERVER="http://127.0.0.1:$PORT/" expect "join forwards target" 0 "join --init demo@v1.0 --hub http://127.0.0.1:$PORT --rung low --run default" scoped join demo --release v1.0 --rung low --run default
-check "activate after join" grep -qx "demo 2026-01-04.1" "$CAMUS_HOME/active"
+join_id=${join_low##*/}
+join_id=${join_id%.json}
+CAMUS_SERVER="http://127.0.0.1:$PORT/" expect "join forwards target" 0 "join --init demo@v1.0 --hub http://127.0.0.1:$PORT --rung low --run default --target-id $join_id" good join "$join_low"
+check "activate after join" grep -qx "demo $revision" "$CAMUS_HOME/active"
+expect "unversioned join omits run flag" 0 "join --init demo --hub http://127.0.0.1:$PORT --rung low --target-id" good join "$join_unversioned"
 
 # Exercise both sides of an interruption between workspace commit and marker replacement.
 printf '{"id":"attempt","release":"demo 2026-01-01.1","workspace":"%s/joined.json"}\n' "$work" > "$work/pending"
 echo '{"activationId":"earlier"}' > "$work/joined.json"
 cp "$work/pending" "$CAMUS_HOME/pending-join.json"
-expect "interruption before workspace commit keeps old version" 0 "* demo 2026-01-04.1" scoped list
+expect "interruption before workspace commit keeps old version" 0 "* demo $revision" good list
 check "pre-commit journal cleared" test ! -e "$CAMUS_HOME/pending-join.json"
 echo '{"activationId":"attempt"}' > "$work/joined.json"
 cp "$work/pending" "$CAMUS_HOME/pending-join.json"
 check "launcher finishes interrupted workspace commit" sh -c "'$CAMUS_HOME/bin/camus' | grep -qx 'fake camus v24.19.0'"
 check "launcher and marker agree after recovery" grep -qx "demo 2026-01-01.1" "$CAMUS_HOME/active"
 check "post-commit journal cleared" test ! -e "$CAMUS_HOME/pending-join.json"
-expect "recovered release remains active" 0 "* demo 2026-01-01.1" scoped list
+expect "recovered release remains active" 0 "* demo 2026-01-01.1" good list
 
 unset CAMUS_SERVER
 original_dir=$PWD
@@ -158,14 +219,14 @@ mkdir -p "$work/broken-workspace/.camus"
 for bad in '{' 'null' '[]'; do
   cd "$work/broken-workspace" || exit 1
   echo "$bad" > .camus/joined.json
-  expect "failed switch with invalid workspace" 7 "Kept previous selection" scoped join demo --hub http://127.0.0.1 --rung missing
+  expect "failed switch with invalid workspace" 7 "Kept previous selection" good join "$join_missing"
   cd "$original_dir" || exit 1
   check "quarantined invalid transaction" test -f "$CAMUS_HOME/unresolved-join.json"
   check "no pending global transaction" test ! -e "$CAMUS_HOME/pending-join.json"
-  expect "healthy workspace can list" 0 "* demo 2026-01-01.1" scoped list
+  expect "healthy workspace can list" 0 "* demo 2026-01-01.1" good list
   check "healthy workspace can launch" sh -c "'$CAMUS_HOME/bin/camus' | grep -qx 'fake camus v24.19.0'"
 done
-expect "healthy workspace can rejoin" 0 "is active" scoped join demo
+expect "healthy workspace can rejoin" 0 "is active" good join "$join_low"
 
 # Hold a second cache miss until the first install has completed. Its staged tree
 # must not replace the first install or remove files in use by the first client.
@@ -185,7 +246,7 @@ chmod +x "$work/shim/curl"
 export CAMUS_HOME="$work/cold"
 REAL_CURL=$(command -v curl)
 export REAL_CURL
-TEST_ROOT="$work" PATH="$work/shim:$PATH" CAMUSUP_MANIFEST="$work/scoped.json" "$SHELL_UNDER_TEST" "$CAMUSUP" join demo > "$work/slow" 2>&1 &
+TEST_ROOT="$work" PATH="$work/shim:$PATH" CAMUSUP_MANIFEST="$work/good.json" "$SHELL_UNDER_TEST" "$CAMUSUP" join "$join_low" > "$work/slow" 2>&1 &
 slow=$!
 i=0
 while [ "$i" -lt 200 ]; do
@@ -194,8 +255,8 @@ while [ "$i" -lt 200 ]; do
   sleep 0.05
 done
 check "two cold downloads overlap" test -f "$work/waiting"
-expect "first cold join" 0 "is active" scoped join demo
-dest="$CAMUS_HOME/versions/demo/2026-01-04.1"
+expect "first cold join" 0 "is active" good join "$join_low"
+dest="$CAMUS_HOME/versions/demo/$revision"
 touch "$dest/in-use"
 touch "$work/go"
 check "second cold join" wait "$slow"

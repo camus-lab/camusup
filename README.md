@@ -12,15 +12,15 @@ Then add `~/.camus/bin` to your `PATH`. Needs `curl`, `tar` and `python3` on mac
 
 ## Usage
 
+Open the selected campaign run on its destination Hub and copy its join URL. The URL identifies one campaign, rung, release, and run.
+
 ```sh
-camusup join alpen-statediff --rung public
+camusup join 'https://hub.example/api/v1/join-targets/<sha256>.json'
 camus next
 camus release
-camusup join circle-packing --rung n26
-camus next
 ```
 
-Run both joins in the same directory to reuse your workspace identity. Join needs a compatible campaign archive and Hub. It uses the archive origin by default. Set `--hub <url>` to select a Hub or add `--release v1.0 --run default` to require a specific run. If `CAMUS_SERVER` points elsewhere, unset it or update it to match before joining. Repeating the same join keeps your current lease. If validation or registration fails, the previous launcher stays active. The launcher is shared across workspaces, so rejoin when returning to a workspace that needs another client. After an interruption, `camus` or `camusup list` checks whether the workspace committed the join and restores the matching active version.
+To switch campaigns in the same workspace, use the other run's join URL. The workspace keeps its signing identity. A join URL pins the descriptor bytes, contributor archive, and Hub origin. A missing old run fails instead of joining a replacement. If `CAMUS_SERVER` points to a different Hub, unset it before joining. A failed join leaves the previous launcher active. After an interruption, `camus` or `camusup list` checks whether the workspace committed the join and restores the matching active version.
 
 ```sh
 camusup <campaign>   # install or update a campaign's CLI and make it active
@@ -28,7 +28,7 @@ camusup list         # show installed releases
 camusup update       # update camusup itself
 ```
 
-Each release is downloaded from the campaign's Hub and checked against the sha256 in [`releases.json`](releases.json). Nothing updates on its own.
+The campaign install command reads [`releases.json`](releases.json). URL joins use the pinned Hub descriptor and verify its digest and the archive SHA-256; they do not consult the release manifest. Nothing updates on its own.
 
 To uninstall, delete `~/.camus`.
 
