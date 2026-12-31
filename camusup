@@ -2,7 +2,7 @@
 # camusup: install and update the Camus contributor CLI.
 set -eu
 
-VERSION=0.1.0
+VERSION=0.2.0
 NODE_VERSION=24.19.0
 CAMUS_HOME=${CAMUS_HOME:-"$HOME/.camus"}
 MANIFEST=${CAMUSUP_MANIFEST:-https://raw.githubusercontent.com/camus-lab/camusup/main/releases.json}
@@ -15,6 +15,7 @@ usage() {
   cat <<EOF
 camusup $VERSION
   camusup <campaign>   install or update a campaign's CLI and make it active
+  camusup join <campaign> [--rung <id>] [--hub <url>] [--release v1.x] [--run <id>]
   camusup list         show installed releases
   camusup update       update camusup itself
 EOF
@@ -88,6 +89,26 @@ path_hint() {
   esac
 }
 
+# Downloads may overlap. Publish a complete tree once and never replace a live client.
+publish_tree() {
+  python3 -I - "$CAMUS_HOME" "$1" "$2" "$3" "${4:-}" <<'PYTHON'
+import fcntl, os, sys
+from pathlib import Path
+
+home, staged, dest = map(Path, sys.argv[1:4])
+entry, digest = sys.argv[4:]
+with (home / "install.lock").open("a") as lock:
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    if (dest / entry).is_file():
+        if digest and (dest / ".sha256").read_text().strip() != digest:
+            sys.exit("camusup: already installed with a different sha256")
+        sys.exit(0)
+    if dest.exists():
+        os.rename(dest, staged.parent / "incomplete")
+    os.rename(staged, dest)
+PYTHON
+}
+
 # Sets node_dir to a managed Node, or leaves it empty when the right one is on PATH.
 ensure_node() {
   node_dir=
@@ -108,7 +129,100 @@ ensure_node() {
   [ "$(sha256 "$tmp/$archive")" = "$sha" ] || die "Node download failed its sha256 check"
   mkdir -p "$tmp/node" "$CAMUS_HOME/node"
   tar -xf "$tmp/$archive" --strip-components=1 -C "$tmp/node"
-  mv "$tmp/node" "$node_dir"
+  publish_tree "$tmp/node" "$node_dir" bin/node
+}
+
+# The launcher always reads the same marker as "list". Serialize activation and
+# recover an interrupted join from the transaction ID in the atomic workspace file.
+write_launcher() {
+  cat > "$tmp/launcher" <<'PYTHON'
+#!/usr/bin/env python3
+import fcntl, json, os, re, subprocess, sys, tempfile, uuid
+from pathlib import Path
+
+script = Path(__file__).resolve()
+launch = script.name == "camus"
+home = script.parent.parent if launch else Path(sys.argv[1])
+active = home / "active"
+pending = home / "pending-join.json"
+
+def publish(path, value):
+    with tempfile.NamedTemporaryFile("w", dir=home, delete=False) as f:
+        f.write(value + "\n")
+        f.flush()
+        os.fsync(f.fileno())
+    try:
+        os.replace(f.name, path)
+    finally:
+        if os.path.exists(f.name):
+            os.unlink(f.name)
+
+def recover():
+    if not pending.exists():
+        return
+    try:
+        txn = json.loads(pending.read_text())
+        if not isinstance(txn, dict) or not all(isinstance(txn.get(k), str) and txn[k]
+                                                for k in ("workspace", "release", "id")):
+            raise ValueError("invalid activation journal")
+        joined = json.loads(Path(txn["workspace"]).read_text())
+        if not isinstance(joined, dict):
+            raise ValueError("invalid workspace selection")
+    except (ValueError, OSError):
+        # A broken workspace must not block commands in unrelated workspaces.
+        # Preserve the evidence and keep the last confirmed active version.
+        os.replace(pending, home / "unresolved-join.json")
+        print("camusup: could not confirm interrupted join. Kept previous selection. Rejoin in the affected workspace.", file=sys.stderr)
+        return
+    committed = joined.get("activationId") == txn["id"]
+    if committed:
+        publish(active, txn["release"])
+    pending.unlink()
+    return committed
+
+def client(release):
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]* [A-Za-z0-9][A-Za-z0-9._-]*", release):
+        sys.exit("camusup: no active release")
+    return str(home / "versions" / Path(*release.split()) / "camus")
+
+node = home / "node" / "NODE_PIN" / "bin"
+if (node / "node").is_file():
+    os.environ["PATH"] = str(node) + os.pathsep + os.environ.get("PATH", "")
+
+with (home / "activation.lock").open("a") as lock:
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    recover()
+    current = active.read_text().strip() if active.exists() else ""
+    if launch:
+        command = client(current)
+    elif len(sys.argv) == 2:
+        for file in sorted((home / "versions").glob("*/*/camus")):
+            release = file.parent.parent.name + " " + file.parent.name
+            print(("* " if current == release else "  ") + release)
+        sys.exit(0)
+    else:
+        release = sys.argv[2] + " " + sys.argv[3]
+        command = client(release)
+        os.replace(script, home / "bin" / "camus")
+        if len(sys.argv) > 4:
+            token = uuid.uuid4().hex
+            publish(pending, json.dumps(dict(id=token, release=release,
+                workspace=str(Path.cwd() / ".camus" / "joined.json"))))
+            result = subprocess.run([command, *sys.argv[4:]], env=dict(os.environ, CAMUSUP_ACTIVATION_ID=token),
+                                    pass_fds=(lock.fileno(),))
+            committed = recover()
+            if result.returncode:
+                sys.exit(result.returncode)
+            if not committed:
+                sys.exit("camusup: workspace did not commit this join. Rejoin before continuing.")
+        else:
+            publish(active, release)
+        sys.exit(0)
+os.execv(command, [command, *sys.argv[1:]])
+PYTHON
+  sed "s/NODE_PIN/$NODE_VERSION/" "$tmp/launcher" > "$tmp/pinned"
+  mv "$tmp/pinned" "$tmp/launcher"
+  chmod 755 "$tmp/launcher"
 }
 
 install() {
@@ -135,32 +249,36 @@ install() {
     [ -f "$tmp/client/camus" ] || die "release archive has no camus launcher"
     printf '%s\n' "$sum" > "$tmp/client/.sha256"
     mkdir -p "$CAMUS_HOME/versions/$campaign"
-    rm -rf "$dest"
-    mv "$tmp/client" "$dest"
+    publish_tree "$tmp/client" "$dest" camus "$sum"
   fi
   ensure_node
 
-  {
-    printf '#!/bin/sh\n'
-    if [ -n "$node_dir" ]; then printf "PATH='%s/bin':\"\$PATH\"\nexport PATH\n" "$node_dir"; fi
-    printf "exec '%s/camus' \"\$@\"\n" "$dest"
-  } > "$tmp/launcher"
-  chmod 755 "$tmp/launcher"
-  mv "$tmp/launcher" "$CAMUS_HOME/bin/camus"
-  printf '%s %s\n' "$campaign" "$version" > "$tmp/active"
-  mv "$tmp/active" "$CAMUS_HOME/active"
+  write_launcher
+  # Do not change the active launcher if validation or registration fails.
+  if [ "${2:-}" = join ]; then
+    [ -f "$dest/JOIN_V1" ] && [ "$(cat "$dest/JOIN_V1")" = "$campaign" ] ||
+      die "this release does not support workspace join; publish a compatible client first"
+    if [ -z "$hub" ]; then
+      hub=$(python3 -c 'import sys,urllib.parse; u=urllib.parse.urlsplit(sys.argv[1]); print(u.scheme+"://"+u.netloc)' "$url")
+    fi
+    if [ -n "${CAMUS_SERVER:-}" ] && [ "${CAMUS_SERVER%/}" != "${hub%/}" ]; then
+      die "CAMUS_SERVER conflicts with the selected Hub; unset it or set it to the intended Hub before joining"
+    fi
+    set -- join --init "$campaign${release:+@$release}" --hub "$hub"
+    if [ -n "$rung" ]; then set -- "$@" --rung "$rung"; fi
+    if [ -n "$run" ]; then set -- "$@" --run "$run"; fi
+  else
+    set --
+  fi
+  python3 -I "$tmp/launcher" "$CAMUS_HOME" "$campaign" "$version" "$@"
   say "$campaign $version is active"
   path_hint
 }
 
 list() {
-  active=$(cat "$CAMUS_HOME/active" 2>/dev/null || true)
-  for dir in "$CAMUS_HOME"/versions/*/*/; do
-    [ -e "$dir/camus" ] || continue
-    release="$(basename "$(dirname "$dir")") $(basename "$dir")"
-    if [ "$release" = "$active" ]; then mark='*'; else mark=' '; fi
-    printf '%s %s\n' "$mark" "$release"
-  done
+  setup
+  write_launcher
+  python3 -I "$tmp/launcher" "$CAMUS_HOME"
 }
 
 update() {
@@ -178,6 +296,24 @@ update() {
 case ${1:-} in
   ''|-h|--help|help) usage ;;
   -V|--version) echo "camusup $VERSION" ;;
+  join)
+    [ "$#" -ge 2 ] || { usage >&2; exit 2; }
+    name=$2
+    shift 2
+    hub="" rung="" release="" run=""
+    while [ "$#" -gt 0 ]; do
+      case ${2:-} in ''|-*) die "missing value for $1" ;; esac
+      case $1 in
+        --hub) [ -z "$hub" ] || die "duplicate hub"; hub=$2 ;;
+        --rung) [ -z "$rung" ] || die "duplicate rung"; rung=$2 ;;
+        --release) [ -z "$release" ] || die "duplicate release"; release=$2 ;;
+        --run) [ -z "$run" ] || die "duplicate run"; run=$2 ;;
+        *) die "unknown join option: $1" ;;
+      esac
+      shift 2
+    done
+    [ -z "$run" ] || [ -n "$release" ] || die "--run requires --release"
+    install "$name" join ;;
   list) list ;;
   update) update ;;
   -*) usage >&2; exit 2 ;;
