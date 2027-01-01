@@ -103,6 +103,9 @@ expect "install" 0 "demo 2026-01-01.1 is active" good demo
 check "installed cli runs on the pinned node" sh -c "'$CAMUS_HOME/bin/camus' | grep -qx 'fake camus v24.19.0'"
 expect "directory cannot join a workspace" 1 "exact immutable Hub join URL" good join demo
 expect "join rejects selector flags" 2 "camusup join" good join demo --rung low
+expect "wrong Alpen origin" 1 "exact immutable Hub join URL" good join https://example.org/alpen-v2/v2.2/join
+expect "unknown Alpen run" 1 "exact immutable Hub join URL" good join https://camushub.onrender.com/alpen-v2/v2.3/join
+expect "Alpen selects the manifest client" 1 "no release for campaign 'alpen-statediff'" good join https://camushub.onrender.com/alpen-v2/v2.2/join
 expect "reinstall" 0 "is active" good demo
 check "reinstall downloads nothing" sh -c "! CAMUSUP_MANIFEST='$work/good.json' '$SHELL_UNDER_TEST' '$CAMUSUP' demo | grep -q downloading"
 expect "same version with another sha256" 1 "different archive sha256" changed demo
