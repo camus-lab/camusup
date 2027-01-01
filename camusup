@@ -2,7 +2,7 @@
 # camusup: install and update the Camus contributor CLI.
 set -eu
 
-VERSION=0.2.0
+VERSION=0.2.1
 NODE_VERSION=24.19.0
 CAMUS_HOME=${CAMUS_HOME:-"$HOME/.camus"}
 MANIFEST=${CAMUSUP_MANIFEST:-https://raw.githubusercontent.com/camus-lab/camusup/main/releases.json}
@@ -16,6 +16,7 @@ usage() {
 camusup $VERSION
   camusup <campaign>   install or update a campaign's CLI and make it active
   camusup join <https://hub/api/v1/join-targets/<sha256>.json>
+  camusup join <https://camushub.onrender.com/alpen-v2/v2.2/join>
   camusup list         show installed releases
   camusup update       update camusup itself
 EOF
@@ -278,7 +279,11 @@ with (home / "activation.lock").open("a") as lock:
         release = sys.argv[2] + " " + sys.argv[3]
         command = client(release)
         os.replace(script, home / "bin" / "camus")
-        if len(sys.argv) > 4:
+        if sys.argv[4:6] == ["v2", "join"]:
+            # The v2 client stores a named profile rather than .camus/joined.json.
+            subprocess.run([command, *sys.argv[4:]], check=True)
+            publish(active, release)
+        elif len(sys.argv) > 4:
             token = uuid.uuid4().hex
             publish(pending, json.dumps(dict(id=token, release=release,
                 workspace=str(Path.cwd() / ".camus" / "joined.json"))))
@@ -317,6 +322,16 @@ install() {
 
 join_url() {
   [ "$#" -eq 1 ] || { usage >&2; exit 2; }
+  case "$1" in
+    https://camushub.onrender.com/alpen-v2/v2.[012]/join)
+      [ -z "${CAMUS_SERVER:-}" ] || [ "${CAMUS_SERVER%/}" = https://camushub.onrender.com ] ||
+        die "CAMUS_SERVER conflicts with the selected Hub"
+      alpen_version=${1%/join}
+      alpen_name=alpen2${alpen_version##*.}
+      install alpen-statediff
+      say "run camus v2 $alpen_name board"
+      return ;;
+  esac
   setup
   target_url "$1" > "$tmp/target-url"
   { read -r hub; read -r target_id; } < "$tmp/target-url"
@@ -369,6 +384,23 @@ install_selected() {
     [ "$release" = unversioned ] || set -- "$@" --run "$run"
     set -- "$@" --target-id "$target_id"
     export CAMUSUP_ARCHIVE_SHA256="$sum"
+  elif [ -n "$alpen_name" ]; then
+    profile="$HOME/camus-runs/$alpen_name/hub.json"
+    if [ -f "$profile" ]; then
+      set --
+    else
+      profile="$tmp/profile.json"
+      status=$(curl -fsS --proto '=https' -X POST "$alpen_version/join" -o "$profile" -w '%{http_code}')
+      [ "$status" = 200 ] || die "Alpen join returned HTTP $status"
+      set -- v2 join "$alpen_name" "$profile"
+    fi
+    python3 -I - "$profile" "$alpen_version" <<'PYTHON'
+import json, sys
+with open(sys.argv[1]) as f:
+    data = json.load(f)
+if data.get("url") != sys.argv[2] or data.get("population") != sys.argv[2].split("/")[-1]:
+    sys.exit("camusup: profile does not match the requested Alpen version")
+PYTHON
   else
     set --
   fi
@@ -395,6 +427,7 @@ update() {
   path_hint
 }
 
+alpen_name='' alpen_version=''
 case ${1:-} in
   ''|-h|--help|help) usage ;;
   -V|--version) echo "camusup $VERSION" ;;
